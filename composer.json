@@ -44,5 +44,12 @@
     "prefer-stable": true,
     "scripts": {
         "analyse": "vendor/bin/phpstan analyse --memory-limit=1G"
+    },
+    "extra": {
+        "doppar": {
+            "launchers": [
+                "Doppar\\Queue\\QueueLauncher"
+            ]
+        }
     }
 }
