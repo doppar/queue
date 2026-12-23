@@ -1,5 +1,14 @@
 # Release Notes
 
+## v4.2.1 - 2026-12-23
+
+### What's Changed
+
+* ci: test on PHP 8.6 by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/34
+* Register the launcher for package discovery by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/35
+
+**Full Changelog**: https://github.com/doppar/queue/compare/v4.2.0...v4.2.1
+
 ## v4.2.0 - 2026-10-16
 
 ### What's Changed
@@ -81,8 +90,8 @@
 ### What's Changed
 
 * Added maximum job limit behavior in QueueWorker by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/18
-* Add Per-Job Timeout Support via #[Queueable(timeout)] by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/19
-* [Job Chaining] Added support for multiple sequential jobs by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/20
+* Add Per-Job Timeout Support via #\[Queueable(timeout)\] by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/19
+* \[Job Chaining\] Added support for multiple sequential jobs by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/20
 
 **Full Changelog**: https://github.com/doppar/queue/compare/v1.0.0...v1.1.0
 
