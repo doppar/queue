@@ -1,5 +1,13 @@
 # Release Notes
 
+## v4.3.0 - 2026-12-24
+
+### What's Changed
+
+* Add queue monitoring and control, and fix failure handling by [@techmahedy](https://github.com/techmahedy) in https://github.com/doppar/queue/pull/36
+
+**Full Changelog**: https://github.com/doppar/queue/compare/v4.2.1...v4.3.0
+
 ## v4.2.1 - 2026-12-23
 
 ### What's Changed
