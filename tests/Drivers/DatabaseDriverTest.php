@@ -5,6 +5,7 @@ namespace Doppar\Queue\Tests\Drivers;
 use PDO;
 use Doppar\Queue\Contracts\QueueDriver;
 use Doppar\Queue\Drivers\DatabaseDriver;
+use Doppar\Queue\Exceptions\QueueException;
 use Doppar\Queue\Support\Envelope;
 use Doppar\Queue\Tests\Contract\QueueDriverContract;
 use Doppar\Queue\Tests\Support\QueueSchema;
@@ -246,5 +247,56 @@ class DatabaseDriverTest extends QueueDriverContract
         $this->setConnections(['contract' => $fresh]);
 
         $this->assertSame(0, $this->driver->size('default'), 'the driver must not cache the old handle');
+    }
+
+    public function testARefusedRequeueInsideAnOutsideTransactionUndoesOnlyItself(): void
+    {
+        $this->push('a');
+        $id = $this->driver->moveToFailed($this->driver->pop('default'), 'boom');
+        $this->push('b', unique: 'k');
+
+        $this->pdo->beginTransaction();
+        $this->push('c');
+        $requeued = $this->driver->requeueFailed($id, new Envelope('a2', 'default', 'payload-a2', $this->now, 0, 'k', $this->now));
+        $this->pdo->commit();
+
+        $this->assertFalse($requeued);
+        $this->assertSame(1, $this->driver->countFailed());
+        $this->assertSame(['payload-b', 'payload-c'], $this->drain());
+    }
+
+    public function testMissingMonitoringTablesAreExplainedAndDoNotAffectJobs(): void
+    {
+        $this->pdo->exec('DROP TABLE queue_workers');
+        $this->pdo->exec('DROP TABLE queue_controls');
+
+        $calls = [
+            fn() => $this->driver->pausedQueues(),
+            fn() => $this->driver->pauseQueue('default'),
+            fn() => $this->driver->requestRestart(),
+            fn() => $this->driver->workers(),
+        ];
+
+        foreach ($calls as $call) {
+            try {
+                $call();
+                $this->fail('the missing table must be reported');
+            } catch (QueueException $e) {
+                $this->assertStringContainsString('php pool migrate', $e->getMessage());
+            }
+        }
+
+        $this->push('a');
+        $this->assertSame(['payload-a'], $this->drain());
+    }
+
+    public function testControlsAndWorkersOfOtherConnectionsAreNotShared(): void
+    {
+        $other = new DatabaseDriver(['name' => 'other', 'connection' => 'contract'], fn(): int => $this->now);
+        $other->pauseQueue('default');
+        $other->requestRestart();
+
+        $this->assertSame([], $this->driver->pausedQueues());
+        $this->assertSame(0, $this->driver->restartToken());
     }
 }

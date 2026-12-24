@@ -11,6 +11,9 @@ use Doppar\Queue\Commands\QueueRetryCommand;
 use Doppar\Queue\Commands\QueueFlushCommand;
 use Doppar\Queue\Commands\QueueFailedCommand;
 use Doppar\Queue\Commands\QueueMonitorCommand;
+use Doppar\Queue\Commands\QueuePauseCommand;
+use Doppar\Queue\Commands\QueueRestartCommand;
+use Doppar\Queue\Commands\QueueResumeCommand;
 
 class QueueLauncher extends ServiceLauncher implements GhostableLauncher
 {
@@ -50,6 +53,9 @@ class QueueLauncher extends ServiceLauncher implements GhostableLauncher
             QueueFlushCommand::class,
             QueueFailedCommand::class,
             QueueMonitorCommand::class,
+            QueuePauseCommand::class,
+            QueueResumeCommand::class,
+            QueueRestartCommand::class,
             MakeJobCommand::class
         ]);
     }

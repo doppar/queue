@@ -2,11 +2,13 @@
 
 namespace Doppar\Queue\Drivers;
 
+use Doppar\Queue\Contracts\MonitorableDriver;
 use Doppar\Queue\Support\Envelope;
 use Doppar\Queue\Support\FailedJobRecord;
 use Doppar\Queue\Support\ReservedJob;
+use Doppar\Queue\Support\WorkerRecord;
 
-class MemoryDriver extends BaseDriver
+class MemoryDriver extends BaseDriver implements MonitorableDriver
 {
     /**
      * @var array<string, array<string, mixed>>
@@ -22,6 +24,18 @@ class MemoryDriver extends BaseDriver
      * @var array<int, FailedJobRecord>
      */
     private array $failed = [];
+
+    /**
+     * @var array<string, true>
+     */
+    private array $paused = [];
+
+    /**
+     * @var array<string, WorkerRecord>
+     */
+    private array $workers = [];
+
+    private int $restarts = 0;
 
     private int $sequence = 0;
 
@@ -92,6 +106,7 @@ class MemoryDriver extends BaseDriver
             uasort($candidates, fn(array $a, array $b): int => [$b['priority'], $a['seq']] <=> [$a['priority'], $b['seq']]);
 
             $id = (string) array_key_first($candidates);
+            $readyAt = $this->readyAt($this->jobs[$id]);
 
             $this->jobs[$id]['attempts']++;
             $this->jobs[$id]['reserved_at'] = $now;
@@ -103,7 +118,8 @@ class MemoryDriver extends BaseDriver
                 $this->jobs[$id]['payload'],
                 $this->jobs[$id]['attempts'],
                 $now,
-                $now + $lease
+                $now + $lease,
+                $readyAt
             );
         }
 
@@ -161,8 +177,16 @@ class MemoryDriver extends BaseDriver
      */
     public function fail(ReservedJob $job, string $exception): bool
     {
+        return $this->moveToFailed($job, $exception) !== null;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function moveToFailed(ReservedJob $job, string $exception): string|int|null
+    {
         if (!$this->holds($job)) {
-            return false;
+            return null;
         }
 
         $id = ++$this->failedSequence;
@@ -178,7 +202,7 @@ class MemoryDriver extends BaseDriver
 
         $this->forget((string) $job->id);
 
-        return true;
+        return $id;
     }
 
     /**
@@ -291,6 +315,159 @@ class MemoryDriver extends BaseDriver
     public function countFailed(): int
     {
         return count($this->failed);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function failedPage(int $limit = 50, ?string $after = null, ?string $queue = null): array
+    {
+        $cursor = FailedJobRecord::parseCursor($after);
+        $page = [];
+
+        foreach (array_reverse($this->failed) as $record) {
+            if ($queue !== null && $record->queue !== $queue) {
+                continue;
+            }
+
+            if ($cursor !== null && [$record->failedAt, (int) $record->id] >= [$cursor[0], (int) $cursor[1]]) {
+                continue;
+            }
+
+            if (count($page) >= $limit) {
+                break;
+            }
+
+            $page[] = $record;
+        }
+
+        return $page;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requeueFailed(string|int $id, Envelope $envelope): bool
+    {
+        if (!isset($this->failed[(int) $id]) || !$this->push($envelope)) {
+            return false;
+        }
+
+        unset($this->failed[(int) $id]);
+
+        return true;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function oldestReadyAt(string $queue): ?int
+    {
+        $now = $this->now();
+        $times = [];
+
+        foreach ($this->jobs as $job) {
+            if ($job['queue'] === $queue && $job['available_at'] <= $now && $this->isClaimable($job, $now)) {
+                $times[] = $this->readyAt($job);
+            }
+        }
+
+        return $times === [] ? null : min($times);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pauseQueue(string $queue): void
+    {
+        $this->paused[$queue] = true;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function resumeQueue(string $queue): bool
+    {
+        $paused = isset($this->paused[$queue]);
+        unset($this->paused[$queue]);
+
+        return $paused;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pausedQueues(): array
+    {
+        $names = array_map('strval', array_keys($this->paused));
+        sort($names);
+
+        return $names;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requestRestart(): void
+    {
+        $this->restarts++;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function restartToken(): int
+    {
+        return $this->restarts;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function saveWorker(WorkerRecord $worker): void
+    {
+        $this->workers[$worker->id] = $worker;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function forgetWorker(string $id): bool
+    {
+        $known = isset($this->workers[$id]);
+        unset($this->workers[$id]);
+
+        return $known;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pruneWorkers(int $before): int
+    {
+        $count = count($this->workers);
+        $this->workers = array_filter($this->workers, static fn(WorkerRecord $worker): bool => $worker->lastSeenAt >= $before);
+
+        return $count - count($this->workers);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function workers(): array
+    {
+        return array_values($this->workers);
+    }
+
+    /**
+     * When a job last became claimable: when it was due, or when its lease ran out
+     *
+     * @param array<string, mixed> $job
+     * @return int
+     */
+    private function readyAt(array $job): int
+    {
+        return max((int) $job['available_at'], (int) ($job['lease_expires_at'] ?? 0));
     }
 
     /**

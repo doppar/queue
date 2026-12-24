@@ -38,6 +38,8 @@ return [
             'connection' => null,
             'table' => 'queue_jobs',
             'failed_table' => 'failed_jobs',
+            'workers_table' => 'queue_workers',
+            'controls_table' => 'queue_controls',
             'lease' => 90,
         ],
 

@@ -18,6 +18,7 @@ require __DIR__ . '/../../vendor/autoload.php';
 
 use Doppar\Queue\Drivers\DatabaseDriver;
 use Doppar\Queue\Drivers\RedisDriver;
+use Doppar\Queue\Support\Envelope;
 use Phaseolies\Database\Database;
 use Predis\Client;
 
@@ -60,6 +61,18 @@ if ($spec['mode'] === 'crash') {
     $job = $driver->pop('default');
     echo $job?->payload, "\n";
     posix_kill(getmypid(), SIGKILL);
+}
+
+if ($spec['mode'] === 'retry') {
+    foreach ($driver->failedJobs() as $record) {
+        $envelope = new Envelope(uniqid('job_', true), 'default', $record->payload, time(), 0, null, time());
+
+        if ($driver->requeueFailed($record->id, $envelope)) {
+            echo $record->payload, "\n";
+        }
+    }
+
+    exit(0);
 }
 
 $idle = 0;

@@ -65,6 +65,6 @@ class MysqlDatabaseDriverTest extends DatabaseDriverTest
 
     private function dropTables(PDO $pdo): void
     {
-        $pdo->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs, my_jobs, my_failed');
+        QueueSchema::drop($pdo);
     }
 }

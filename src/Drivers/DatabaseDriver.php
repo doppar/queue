@@ -4,12 +4,15 @@ namespace Doppar\Queue\Drivers;
 
 use PDO;
 use PDOException;
+use Doppar\Queue\Contracts\MonitorableDriver;
+use Doppar\Queue\Exceptions\QueueException;
 use Doppar\Queue\Support\Envelope;
 use Doppar\Queue\Support\FailedJobRecord;
 use Doppar\Queue\Support\ReservedJob;
+use Doppar\Queue\Support\WorkerRecord;
 use Phaseolies\Database\Database;
 
-class DatabaseDriver extends BaseDriver
+class DatabaseDriver extends BaseDriver implements MonitorableDriver
 {
     /**
      * How many candidate rows a pop tries before giving up on this queue,
@@ -26,6 +29,12 @@ class DatabaseDriver extends BaseDriver
      * Prefix of a payload stored base64-encoded because its column could not hold it as is
      */
     private const ENCODED_PREFIX = 'base64:';
+
+    /**
+     * Names under which pauses and restarts are stored
+     */
+    private const PAUSED = 'paused:';
+    private const RESTART = 'restart';
 
     /**
      * @inheritDoc
@@ -96,7 +105,7 @@ class DatabaseDriver extends BaseDriver
         $claimable = '(reserved_at IS NULL OR reserved_at = 0 OR COALESCE(lease_expires_at, reserved_at + ?) <= ?)';
 
         $select = $pdo->prepare(
-            "SELECT id, payload, attempts FROM {$this->table()} "
+            "SELECT id, payload, attempts, available_at, lease_expires_at FROM {$this->table()} "
             . "WHERE queue = ? AND available_at <= ? AND {$claimable} "
             . 'ORDER BY priority DESC, id ASC LIMIT 1'
         );
@@ -125,7 +134,8 @@ class DatabaseDriver extends BaseDriver
                         $this->decodePayload($row['payload']),
                         (int) $row['attempts'] + 1,
                         $now,
-                        $now + $lease
+                        $now + $lease,
+                        max((int) $row['available_at'], (int) $row['lease_expires_at'])
                     );
                 }
 
@@ -182,6 +192,14 @@ class DatabaseDriver extends BaseDriver
      */
     public function fail(ReservedJob $job, string $exception): bool
     {
+        return $this->moveToFailed($job, $exception) !== null;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function moveToFailed(ReservedJob $job, string $exception): string|int|null
+    {
         $pdo = $this->pdo();
 
         // Join a transaction the caller already opened; otherwise own one.
@@ -210,25 +228,27 @@ class DatabaseDriver extends BaseDriver
                     $pdo->rollBack();
                 }
 
-                return false;
+                return null;
             }
 
             $this->run($pdo->prepare(
                 "INSERT INTO {$this->failedTable()} (connection, queue, payload, exception, failed_at) VALUES (?, ?, ?, ?, ?)"
             ), [
-                $this->config['name'] ?? 'database',
+                $this->name(),
                 $row['queue'],
                 $row['payload'],
                 $this->storableText($exception),
                 $this->now(),
             ]);
 
+            $id = (int) $pdo->lastInsertId();
+
             if ($opened) {
                 $opened = false;
                 $pdo->commit();
             }
 
-            return true;
+            return $id;
         } catch (\Throwable $e) {
             if ($opened) {
                 $pdo->rollBack();
@@ -346,6 +366,252 @@ class DatabaseDriver extends BaseDriver
     public function countFailed(): int
     {
         return (int) $this->query("SELECT COUNT(*) FROM {$this->failedTable()}")->fetchColumn();
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function failedPage(int $limit = 50, ?string $after = null, ?string $queue = null): array
+    {
+        $cursor = FailedJobRecord::parseCursor($after);
+        $conditions = [];
+        $params = [];
+
+        if ($cursor !== null) {
+            $conditions[] = '(failed_at < ? OR (failed_at = ? AND id < ?))';
+            array_push($params, $cursor[0], $cursor[0], (int) $cursor[1]);
+        }
+
+        if ($queue !== null) {
+            $conditions[] = 'queue = ?';
+            $params[] = $queue;
+        }
+
+        $where = $conditions === [] ? '' : 'WHERE ' . implode(' AND ', $conditions);
+        $statement = $this->pdo()->prepare(
+            "SELECT id, connection, queue, payload, exception, failed_at FROM {$this->failedTable()} {$where} "
+            . 'ORDER BY failed_at DESC, id DESC LIMIT ' . max(1, $limit)
+        );
+        $this->run($statement, $params);
+
+        return array_map($this->failedRecord(...), $statement->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requeueFailed(string|int $id, Envelope $envelope): bool
+    {
+        $pdo = $this->pdo();
+        $nested = $pdo->inTransaction();
+        $nested ? $pdo->exec('SAVEPOINT queue_requeue') : $pdo->beginTransaction();
+
+        try {
+            $requeued = $this->forgetFailed($id) && $this->push($envelope);
+        } catch (\Throwable $e) {
+            $nested ? $pdo->exec('ROLLBACK TO SAVEPOINT queue_requeue') : $pdo->rollBack();
+
+            throw $e;
+        }
+
+        if ($requeued) {
+            $nested ? $pdo->exec('RELEASE SAVEPOINT queue_requeue') : $pdo->commit();
+        } else {
+            $nested ? $pdo->exec('ROLLBACK TO SAVEPOINT queue_requeue') : $pdo->rollBack();
+        }
+
+        return $requeued;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function oldestReadyAt(string $queue): ?int
+    {
+        $now = $this->now();
+        $default = (int) ($this->config['lease'] ?? self::DEFAULT_LEASE);
+        $statement = $this->pdo()->prepare(
+            "SELECT MIN(CASE WHEN COALESCE(lease_expires_at, 0) > available_at THEN lease_expires_at ELSE available_at END)
+             FROM {$this->table()}
+             WHERE queue = ? AND available_at <= ?
+               AND (reserved_at IS NULL OR reserved_at = 0 OR COALESCE(lease_expires_at, reserved_at + ?) <= ?)"
+        );
+        $this->run($statement, [$queue, $now, $default, $now]);
+        $oldest = $statement->fetchColumn();
+
+        return $oldest === null || $oldest === false ? null : (int) $oldest;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pauseQueue(string $queue): void
+    {
+        $this->monitoring(function () use ($queue): void {
+            $this->insertIgnoringDuplicate(
+                "INSERT INTO {$this->controlsTable()} (connection, name, value) VALUES (?, ?, ?)",
+                [$this->name(), self::PAUSED . $queue, $this->now()]
+            );
+        });
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function resumeQueue(string $queue): bool
+    {
+        return $this->monitoring(fn(): bool => $this->run(
+            $this->pdo()->prepare("DELETE FROM {$this->controlsTable()} WHERE connection = ? AND name = ?"),
+            [$this->name(), self::PAUSED . $queue]
+        )->rowCount() === 1);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pausedQueues(): array
+    {
+        $names = array_filter(
+            array_keys($this->controls()),
+            static fn(string $name): bool => str_starts_with($name, self::PAUSED)
+        );
+        $names = array_map(static fn(string $name): string => substr($name, strlen(self::PAUSED)), $names);
+        sort($names);
+
+        return $names;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requestRestart(): void
+    {
+        $this->monitoring(function (): void {
+            $this->insertIgnoringDuplicate(
+                "INSERT INTO {$this->controlsTable()} (connection, name, value) VALUES (?, ?, 0)",
+                [$this->name(), self::RESTART]
+            );
+
+            $this->run(
+                $this->pdo()->prepare("UPDATE {$this->controlsTable()} SET value = value + 1 WHERE connection = ? AND name = ?"),
+                [$this->name(), self::RESTART]
+            );
+        });
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function restartToken(): int
+    {
+        return $this->controls()[self::RESTART] ?? 0;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function saveWorker(WorkerRecord $worker): void
+    {
+        $this->monitoring(function () use ($worker): void {
+            $values = [$worker->toJson(), $worker->lastSeenAt];
+            $update = $this->pdo()->prepare(
+                "UPDATE {$this->workersTable()} SET details = ?, last_seen_at = ? WHERE id = ?"
+            );
+
+            if ($this->run($update, [...$values, $worker->id])->rowCount() === 0) {
+                $this->insertIgnoringDuplicate(
+                    "INSERT INTO {$this->workersTable()} (details, last_seen_at, id, connection) VALUES (?, ?, ?, ?)",
+                    [...$values, $worker->id, $this->name()]
+                );
+            }
+        });
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function forgetWorker(string $id): bool
+    {
+        return $this->monitoring(fn(): bool => $this->run(
+            $this->pdo()->prepare("DELETE FROM {$this->workersTable()} WHERE id = ?"),
+            [$id]
+        )->rowCount() === 1);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pruneWorkers(int $before): int
+    {
+        return $this->monitoring(fn(): int => $this->run(
+            $this->pdo()->prepare("DELETE FROM {$this->workersTable()} WHERE connection = ? AND last_seen_at < ?"),
+            [$this->name(), $before]
+        )->rowCount());
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function workers(): array
+    {
+        $rows = $this->monitoring(fn(): array => $this->run(
+            $this->pdo()->prepare("SELECT details FROM {$this->workersTable()} WHERE connection = ? ORDER BY id"),
+            [$this->name()]
+        )->fetchAll(PDO::FETCH_COLUMN));
+
+        return array_values(array_filter(array_map(WorkerRecord::fromJson(...), $rows)));
+    }
+
+    /**
+     * Read every control of this connection
+     *
+     * @return array<string, int>
+     */
+    private function controls(): array
+    {
+        $rows = $this->monitoring(fn(): array => $this->run(
+            $this->pdo()->prepare("SELECT name, value FROM {$this->controlsTable()} WHERE connection = ?"),
+            [$this->name()]
+        )->fetchAll(PDO::FETCH_KEY_PAIR));
+
+        return array_map('intval', $rows);
+    }
+
+    /**
+     * Run a query on the monitoring tables, explaining what to do when they are missing
+     *
+     * @template T
+     * @param \Closure(): T $query
+     * @return T
+     * @throws QueueException
+     */
+    private function monitoring(\Closure $query): mixed
+    {
+        try {
+            return $query();
+        } catch (PDOException $e) {
+            if (in_array((string) $e->getCode(), ['42S02', '42P01'], true) || str_contains($e->getMessage(), 'no such table')) {
+                throw new QueueException('The queue monitoring tables do not exist. Publish the queue migrations, then run: php pool migrate', 0, $e);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Insert a row unless one with the same key exists
+     *
+     * @param string $sql
+     * @param array<int, mixed> $params
+     * @return void
+     */
+    private function insertIgnoringDuplicate(string $sql, array $params): void
+    {
+        $sql = $this->pdo()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+            ? preg_replace('/^INSERT/', 'INSERT IGNORE', $sql)
+            : $sql . ' ON CONFLICT DO NOTHING';
+
+        $this->run($this->pdo()->prepare((string) $sql), $params);
     }
 
     /**
@@ -534,5 +800,29 @@ class DatabaseDriver extends BaseDriver
     private function failedTable(): string
     {
         return (string) ($this->config['failed_table'] ?? 'failed_jobs');
+    }
+
+    /**
+     * @return string
+     */
+    private function workersTable(): string
+    {
+        return (string) ($this->config['workers_table'] ?? 'queue_workers');
+    }
+
+    /**
+     * @return string
+     */
+    private function controlsTable(): string
+    {
+        return (string) ($this->config['controls_table'] ?? 'queue_controls');
+    }
+
+    /**
+     * @return string
+     */
+    private function name(): string
+    {
+        return (string) ($this->config['name'] ?? 'database');
     }
 }

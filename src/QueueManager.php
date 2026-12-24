@@ -3,18 +3,33 @@
 namespace Doppar\Queue;
 
 use Closure;
+use Doppar\Queue\Concerns\EmitsSignals;
 use Doppar\Queue\Contracts\JobInterface;
+use Doppar\Queue\Contracts\MonitorableDriver;
 use Doppar\Queue\Contracts\QueueDriver;
 use Doppar\Queue\Drivers\DatabaseDriver;
 use Doppar\Queue\Drivers\MemoryDriver;
 use Doppar\Queue\Drivers\RedisDriver;
+use Doppar\Queue\Exceptions\JobProcessException;
 use Doppar\Queue\Exceptions\QueueException;
+use Doppar\Queue\Signals\FailedJobRetried;
+use Doppar\Queue\Signals\JobQueued;
+use Doppar\Queue\Signals\QueuePaused;
+use Doppar\Queue\Signals\QueueResumed;
 use Doppar\Queue\Support\Envelope;
 use Doppar\Queue\Support\FailedJobRecord;
 use Doppar\Queue\Support\ReservedJob;
+use Doppar\Queue\Support\WorkerRecord;
 
 class QueueManager
 {
+    use EmitsSignals;
+
+    /**
+     * Failed jobs read at a time by eachFailed()
+     */
+    private const FAILED_PAGE = 100;
+
     /**
      * The default queue name.
      *
@@ -122,12 +137,19 @@ class QueueManager
     {
         try {
             $envelope = $this->envelopeFor($job);
-            $stored = $this->connection($this->connectionFor($job, $connection))->push($envelope);
-
-            return $stored ? $envelope->id : null;
+            $name = $this->connectionFor($job, $connection) ?? $this->getDefaultConnection();
+            $stored = $this->connection($name)->push($envelope);
         } catch (\Throwable $e) {
             throw new QueueException("Failed to push job to queue: " . $e->getMessage(), 0, $e);
         }
+
+        if (!$stored) {
+            return null;
+        }
+
+        $this->announceQueued($job, $envelope, $name);
+
+        return $envelope->id;
     }
 
     /**
@@ -144,13 +166,13 @@ class QueueManager
             $grouped = [];
 
             foreach ($jobs as $job) {
-                $grouped[$this->connectionFor($job, $connection) ?? $this->getDefaultConnection()][] = $this->envelopeFor($job);
+                $grouped[$this->connectionFor($job, $connection) ?? $this->getDefaultConnection()][] = [$job, $this->envelopeFor($job)];
             }
 
             $stored = 0;
 
-            foreach ($grouped as $name => $envelopes) {
-                $stored += $this->connection($name)->pushMany($envelopes);
+            foreach ($grouped as $name => $entries) {
+                $stored += $this->storeMany((string) $name, $entries);
             }
 
             return $stored;
@@ -216,11 +238,16 @@ class QueueManager
      * @param ReservedJob $queueJob
      * @param \Throwable $exception
      * @param string|null $connection
-     * @return void
+     * @return string|int|bool
      */
-    public function markAsFailed(ReservedJob $queueJob, \Throwable $exception, ?string $connection = null): void
+    public function markAsFailed(ReservedJob $queueJob, \Throwable $exception, ?string $connection = null): string|int|bool
     {
-        $this->connection($connection)->fail($queueJob, $this->formatException($exception));
+        $driver = $this->connection($connection);
+        $text = $this->formatException($exception);
+
+        return $driver instanceof MonitorableDriver
+            ? $driver->moveToFailed($queueJob, $text) ?? false
+            : $driver->fail($queueJob, $text);
     }
 
     /**
@@ -281,11 +308,316 @@ class QueueManager
             $job->attempts = 0;
         }
 
-        if ($this->push($job, $connection) === null) {
+        $previousJobId = $job->getJobId();
+        $name = $connection ?? $this->getDefaultConnection();
+
+        if (!$this->requeue($driver, $record, $job, $name)) {
             return false;
         }
 
-        return $driver->forgetFailed($record->id);
+        $this->emitAfterCommit(
+            FailedJobRetried::class,
+            fn() => new FailedJobRetried($name, $job->queue(), $job->getJobId(), $job::class, $record->id, $previousJobId),
+            $this->databaseOf($name)
+        );
+
+        return true;
+    }
+
+    /**
+     * Get one page of failed jobs, newest first.
+     *
+     * @param int $limit
+     * @param string|null $after
+     * @param string|null $queue
+     * @param string|null $connection
+     * @return array<int, FailedJobRecord>
+     */
+    public function failedPage(int $limit = 50, ?string $after = null, ?string $queue = null, ?string $connection = null): array
+    {
+        return $this->monitorable($connection)->failedPage($limit, $after, $queue);
+    }
+
+    /**
+     * Walk through every failed job, newest first, without loading them all at once.
+     *
+     * @param string|null $queue
+     * @param string|null $connection
+     * @return \Generator<int, FailedJobRecord>
+     */
+    public function eachFailed(?string $queue = null, ?string $connection = null): \Generator
+    {
+        $driver = $this->connection($connection);
+
+        if (!$driver instanceof MonitorableDriver) {
+            foreach ($driver->failedJobs() as $record) {
+                if ($queue === null || $record->queue === $queue) {
+                    yield $record;
+                }
+            }
+
+            return;
+        }
+
+        $cursor = null;
+
+        while (($page = $driver->failedPage(self::FAILED_PAGE, $cursor, $queue)) !== []) {
+            $cursor = $page[array_key_last($page)]->cursor();
+
+            foreach ($page as $record) {
+                yield $record;
+            }
+        }
+    }
+
+    /**
+     * Get how many seconds the job at the front of a queue has been ready to run.
+     *
+     * @param string $queue
+     * @param string|null $connection
+     * @return int|null
+     */
+    public function waitTime(string $queue = 'default', ?string $connection = null): ?int
+    {
+        $oldest = $this->monitorable($connection)->oldestReadyAt($queue);
+
+        return $oldest === null ? null : max(0, $this->now() - $oldest);
+    }
+
+    /**
+     * Stop daemon workers from taking jobs of a queue. Jobs can still be pushed to it.
+     *
+     * @param string $queue
+     * @param string|null $connection
+     * @return void
+     */
+    public function pause(string $queue = 'default', ?string $connection = null): void
+    {
+        $this->monitorable($connection)->pauseQueue($queue);
+
+        $name = $connection ?? $this->getDefaultConnection();
+        $this->emit(QueuePaused::class, fn() => new QueuePaused($name, $queue));
+    }
+
+    /**
+     * Let daemon workers take jobs of a paused queue again.
+     *
+     * @param string $queue
+     * @param string|null $connection
+     * @return bool
+     */
+    public function resume(string $queue = 'default', ?string $connection = null): bool
+    {
+        if (!$this->monitorable($connection)->resumeQueue($queue)) {
+            return false;
+        }
+
+        $name = $connection ?? $this->getDefaultConnection();
+        $this->emit(QueueResumed::class, fn() => new QueueResumed($name, $queue));
+
+        return true;
+    }
+
+    /**
+     * Get the names of the paused queues.
+     *
+     * @param string|null $connection
+     * @return array<int, string>
+     */
+    public function pausedQueues(?string $connection = null): array
+    {
+        return $this->monitorable($connection)->pausedQueues();
+    }
+
+    /**
+     * Ask every daemon worker of a connection to stop after its current job.
+     *
+     * @param string|null $connection
+     * @return void
+     */
+    public function restartWorkers(?string $connection = null): void
+    {
+        $this->monitorable($connection)->requestRestart();
+    }
+
+    /**
+     * Get the daemon workers of a connection.
+     *
+     * @param string|null $connection
+     * @return array<int, WorkerRecord>
+     */
+    public function workers(?string $connection = null): array
+    {
+        return $this->monitorable($connection)->workers();
+    }
+
+    /**
+     * Determine if a connection can be monitored and controlled.
+     *
+     * @param string|null $connection
+     * @return bool
+     */
+    public function isMonitorable(?string $connection = null): bool
+    {
+        return $this->connection($connection) instanceof MonitorableDriver;
+    }
+
+    /**
+     * Get the current unix time of the queue.
+     *
+     * @return int
+     */
+    public function now(): int
+    {
+        return ($this->clock)();
+    }
+
+    /**
+     * Get a connection that can be monitored.
+     *
+     * @param string|null $connection
+     * @return MonitorableDriver
+     * @throws QueueException
+     */
+    protected function monitorable(?string $connection): MonitorableDriver
+    {
+        $driver = $this->connection($connection);
+
+        if (!$driver instanceof MonitorableDriver) {
+            $name = $connection ?? $this->getDefaultConnection();
+
+            throw new QueueException("Queue connection [{$name}] uses a driver that cannot be monitored.");
+        }
+
+        return $driver;
+    }
+
+    /**
+     * Put a failed job back on its queue, in one atomic step when the driver can.
+     *
+     * @param QueueDriver $driver
+     * @param FailedJobRecord $record
+     * @param JobInterface $job
+     * @param string $name
+     * @return bool
+     */
+    protected function requeue(QueueDriver $driver, FailedJobRecord $record, JobInterface $job, string $name): bool
+    {
+        $target = $this->connectionFor($job, $name) ?? $name;
+
+        if (!$driver instanceof MonitorableDriver || $this->connection($target) !== $driver) {
+            return $this->push($job, $name) !== null && $driver->forgetFailed($record->id);
+        }
+
+        $envelope = $this->envelopeFor($job);
+
+        if (!$driver->requeueFailed($record->id, $envelope)) {
+            return false;
+        }
+
+        $this->announceQueued($job, $envelope, $target);
+
+        return true;
+    }
+
+    /**
+     * Store jobs of one connection in order. Unique jobs go one at a time, since
+     * only a single push tells whether that job was refused.
+     *
+     * @param string $name
+     * @param array<int, array{JobInterface, Envelope}> $entries
+     * @return int
+     */
+    protected function storeMany(string $name, array $entries): int
+    {
+        $driver = $this->connection($name);
+
+        if ($this->busFor(JobQueued::class) === null) {
+            return $driver->pushMany(array_column($entries, 1));
+        }
+
+        $stored = 0;
+        $batch = [];
+
+        foreach ($entries as [$job, $envelope]) {
+            if ($envelope->uniqueKey === null) {
+                $batch[] = [$job, $envelope];
+                continue;
+            }
+
+            $stored += $this->storeBatch($name, $batch);
+            $batch = [];
+
+            if ($driver->push($envelope)) {
+                $stored++;
+                $this->announceQueued($job, $envelope, $name);
+            }
+        }
+
+        return $stored + $this->storeBatch($name, $batch);
+    }
+
+    /**
+     * Store jobs that cannot be refused and announce each of them.
+     *
+     * @param string $name
+     * @param array<int, array{JobInterface, Envelope}> $batch
+     * @return int
+     */
+    protected function storeBatch(string $name, array $batch): int
+    {
+        if ($batch === []) {
+            return 0;
+        }
+
+        $stored = $this->connection($name)->pushMany(array_column($batch, 1));
+
+        foreach ($batch as [$job, $envelope]) {
+            $this->announceQueued($job, $envelope, $name);
+        }
+
+        return $stored;
+    }
+
+    /**
+     * Emit the signal for a stored job, after commit when it was stored inside a transaction.
+     *
+     * @param JobInterface $job
+     * @param Envelope $envelope
+     * @param string $name
+     * @return void
+     */
+    protected function announceQueued(JobInterface $job, Envelope $envelope, string $name): void
+    {
+        $build = static fn() => new JobQueued(
+            $name,
+            $envelope->queue,
+            $envelope->id,
+            $job::class,
+            $job,
+            $envelope->priority,
+            $envelope->createdAt,
+            $envelope->availableAt
+        );
+
+        if ($this->connection($name) instanceof DatabaseDriver) {
+            $this->emitAfterCommit(JobQueued::class, $build, $this->databaseOf($name));
+
+            return;
+        }
+
+        $this->emit(JobQueued::class, $build);
+    }
+
+    /**
+     * Get the database connection a queue connection stores its jobs on.
+     *
+     * @param string $name
+     * @return string|null
+     */
+    protected function databaseOf(string $name): ?string
+    {
+        return $this->config()['connections'][$name]['connection'] ?? null;
     }
 
     /**
@@ -420,11 +752,11 @@ class QueueManager
     {
         return sprintf(
             "%s: %s in %s:%d\nStack trace:\n%s",
-            get_class($exception),
+            JobProcessException::classOf($exception),
             $exception->getMessage(),
             $exception->getFile(),
             $exception->getLine(),
-            $exception->getTraceAsString()
+            $exception instanceof JobProcessException ? $exception->originalTrace : $exception->getTraceAsString()
         );
     }
 

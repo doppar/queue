@@ -232,8 +232,8 @@ class QueueCommandsTest extends TestCase
 
         [$queues, $failed] = $command->tables;
 
-        $this->assertSame(['Queue', 'Ready', 'Delayed', 'Processing'], $queues->headers);
-        $this->assertSame([['emails', 1, 1, 1], ['reports', 1, 0, 0]], $queues->rows);
+        $this->assertSame(['Queue', 'Ready', 'Delayed', 'Processing', 'Status'], $queues->headers);
+        $this->assertSame([['emails', 1, 1, 1, 'running'], ['reports', 1, 0, 0, 'running']], $queues->rows);
         $this->assertSame([['Failed Jobs', 1]], $failed->rows);
     }
 
