@@ -238,7 +238,7 @@ class QueueManager
      * @param ReservedJob $queueJob
      * @param \Throwable $exception
      * @param string|null $connection
-     * @return string|int|
+     * @return string|int|bool
      */
     public function markAsFailed(ReservedJob $queueJob, \Throwable $exception, ?string $connection = null): string|int|bool
     {
