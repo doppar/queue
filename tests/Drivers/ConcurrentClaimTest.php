@@ -61,8 +61,9 @@ class ConcurrentClaimTest extends TestCase
 
         (new \ReflectionProperty(Database::class, 'connections'))->setValue(null, []);
 
-        $this->mysqlPdo?->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs');
-        $this->pgsqlPdo?->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs');
+        foreach (array_filter([$this->mysqlPdo, $this->pgsqlPdo]) as $pdo) {
+            QueueSchema::drop($pdo);
+        }
 
         if (isset($this->redisPrefix)) {
             try {
@@ -102,7 +103,7 @@ class ConcurrentClaimTest extends TestCase
                 $this->backendUnavailable('Could not pin search_path to the scratch schema.');
             }
 
-            $pdo->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs');
+            QueueSchema::drop($pdo);
             QueueSchema::createPgsql($pdo);
             $this->pgsqlPdo = $pdo;
             (new \ReflectionProperty(Database::class, 'connections'))->setValue(null, ['contract' => $pdo]);
@@ -124,7 +125,7 @@ class ConcurrentClaimTest extends TestCase
                 $this->backendUnavailable('Refusing to drop tables: the database name must contain "test" or "scratch".');
             }
 
-            $pdo->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs');
+            QueueSchema::drop($pdo);
             QueueSchema::createMysql($pdo);
             $this->mysqlPdo = $pdo;
             (new \ReflectionProperty(Database::class, 'connections'))->setValue(null, ['contract' => $pdo]);
@@ -282,5 +283,39 @@ class ConcurrentClaimTest extends TestCase
         $this->assertNotNull($recovered, 'the job must come back once the lease has expired');
         $this->assertSame('only-job', $recovered->payload);
         $this->assertSame(2, $recovered->attempts);
+    }
+
+    #[DataProvider('backends')]
+    public function testConcurrentRetriesQueueEachFailedJobExactlyOnce(string $backend): void
+    {
+        $driver = $this->driver($backend, 300);
+        $now = time();
+
+        for ($i = 0; $i < 60; $i++) {
+            $driver->push(new Envelope("job-{$i}", 'default', "job-{$i}", $now, 0, null, $now));
+            $driver->fail($driver->pop('default'), 'boom');
+        }
+
+        $startAt = microtime(true) + 1.0;
+        $workers = [];
+
+        for ($w = 0; $w < self::WORKERS; $w++) {
+            $workers[] = $this->spawn($this->spec($backend, 300, 'retry', $startAt));
+        }
+
+        $retried = [];
+
+        foreach ($workers as $index => $worker) {
+            [$lines, $stderr, $exit] = $this->collect($worker);
+
+            $this->assertSame('', $stderr, "worker {$index} wrote to stderr");
+            $this->assertSame(0, $exit);
+            $retried = array_merge($retried, $lines);
+        }
+
+        $this->assertCount(60, $retried);
+        $this->assertCount(60, array_unique($retried), 'no failed job may be retried twice');
+        $this->assertSame(0, $driver->countFailed());
+        $this->assertSame(60, $driver->size('default'));
     }
 }

@@ -47,7 +47,7 @@ class QueueRetryCommand extends Command
             return $this->retryFailedJob($manager, $record, $connection) ? Command::SUCCESS : Command::FAILURE;
         }
 
-        foreach ($manager->connection($connection)->failedJobs() as $record) {
+        foreach ($manager->eachFailed(null, $connection) as $record) {
             $this->retryFailedJob($manager, $record, $connection);
         }
 
@@ -65,11 +65,10 @@ class QueueRetryCommand extends Command
     protected function retryFailedJob(QueueManager $manager, FailedJobRecord $record, ?string $connection): bool
     {
         try {
-            $job = $manager->unserializeJob($record->payload);
-            $jobClass = get_class($job);
+            $jobClass = $record->summary()->jobClass ?? 'unknown';
 
             if (!$manager->retryFailed($record, $connection)) {
-                $this->error("✖ Job ID {$record->id} was not requeued (a unique job with the same key is already queued).");
+                $this->error("✖ Job ID {$record->id} was not requeued (a unique job with the same key is already queued, or it was retried elsewhere).");
                 return false;
             }
 

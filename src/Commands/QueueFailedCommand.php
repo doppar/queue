@@ -31,31 +31,25 @@ class QueueFailedCommand extends Command
      */
     public function handle(): int
     {
-        $failedJobs = app(QueueManager::class)->connection($this->stringOption('connection'))->failedJobs();
+        $table = null;
 
-        if ($failedJobs === []) {
-            $this->info("No failed jobs found.");
-            return Command::SUCCESS;
-        }
-
-        // Create table
-        $table = $this->createTable();
-        $table->setHeaders(['ID', 'Job', 'Queue', 'Failed At']);
-
-        foreach ($failedJobs as $job) {
-            $data = @unserialize($job->payload);
-
-            $jobClass = null;
-            if (is_array($data) && isset($data['job']) && is_object($data['job'])) {
-                $jobClass = get_class($data['job']);
+        foreach (app(QueueManager::class)->eachFailed(null, $this->stringOption('connection')) as $job) {
+            if ($table === null) {
+                $table = $this->createTable();
+                $table->setHeaders(['ID', 'Job', 'Queue', 'Failed At']);
             }
 
             $table->addRow([
                 $job->id,
-                $jobClass,
+                $job->summary()->jobClass,
                 $job->queue,
                 date('Y-m-d H:i:s', $job->failedAt),
             ]);
+        }
+
+        if ($table === null) {
+            $this->info("No failed jobs found.");
+            return Command::SUCCESS;
         }
 
         // Render table

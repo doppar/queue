@@ -32,6 +32,8 @@ final class QueueSchema
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         ");
 
+        $pdo->exec("CREATE INDEX queue_jobs_claim_index ON queue_jobs (queue, priority DESC, id)");
+
         $pdo->exec("
             CREATE TABLE failed_jobs (
                 id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -41,6 +43,25 @@ final class QueueSchema
                 exception LONGTEXT NOT NULL,
                 failed_at INT UNSIGNED NOT NULL,
                 KEY idx_failed_jobs_failed_at (failed_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ");
+
+        $pdo->exec("
+            CREATE TABLE queue_workers (
+                id VARCHAR(100) NOT NULL PRIMARY KEY,
+                connection VARCHAR(100) NOT NULL,
+                details TEXT NOT NULL,
+                last_seen_at INT UNSIGNED NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ");
+
+        $pdo->exec("
+            CREATE TABLE queue_controls (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                connection VARCHAR(100) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                value BIGINT NOT NULL DEFAULT 0,
+                UNIQUE (connection, name)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         ");
     }
@@ -69,6 +90,8 @@ final class QueueSchema
         $pdo->exec("CREATE INDEX idx_queue_jobs_queue ON queue_jobs (queue)");
         $pdo->exec("CREATE INDEX idx_queue_jobs_reserved_at ON queue_jobs (reserved_at)");
 
+        $pdo->exec("CREATE INDEX queue_jobs_claim_index ON queue_jobs (queue, priority DESC, id)");
+
         $pdo->exec("
             CREATE TABLE failed_jobs (
                 id BIGSERIAL PRIMARY KEY,
@@ -81,6 +104,25 @@ final class QueueSchema
         ");
 
         $pdo->exec("CREATE INDEX idx_failed_jobs_failed_at ON failed_jobs (failed_at)");
+
+        $pdo->exec("
+            CREATE TABLE queue_workers (
+                id VARCHAR(100) NOT NULL PRIMARY KEY,
+                connection VARCHAR(100) NOT NULL,
+                details TEXT NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            )
+        ");
+
+        $pdo->exec("
+            CREATE TABLE queue_controls (
+                id BIGSERIAL PRIMARY KEY,
+                connection VARCHAR(100) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                value BIGINT NOT NULL DEFAULT 0,
+                UNIQUE (connection, name)
+            )
+        ");
     }
 
     public static function create(PDO $pdo): void
@@ -103,6 +145,8 @@ final class QueueSchema
         $pdo->exec("CREATE INDEX idx_queue_reserved ON queue_jobs(queue, reserved_at)");
         $pdo->exec("CREATE UNIQUE INDEX idx_queue_unique_key ON queue_jobs(unique_key)");
 
+        $pdo->exec("CREATE INDEX queue_jobs_claim_index ON queue_jobs (queue, priority DESC, id)");
+
         $pdo->exec("
             CREATE TABLE failed_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,5 +159,32 @@ final class QueueSchema
         ");
 
         $pdo->exec("CREATE INDEX idx_failed_at ON failed_jobs(failed_at)");
+
+        $pdo->exec("
+            CREATE TABLE queue_workers (
+                id VARCHAR(100) NOT NULL PRIMARY KEY,
+                connection VARCHAR(100) NOT NULL,
+                details TEXT NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            )
+        ");
+
+        $pdo->exec("
+            CREATE TABLE queue_controls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                connection VARCHAR(100) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                value INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (connection, name)
+            )
+        ");
+    }
+
+    /**
+     * Drop every table the tests create, on MySQL and PostgreSQL.
+     */
+    public static function drop(PDO $pdo): void
+    {
+        $pdo->exec('DROP TABLE IF EXISTS queue_jobs, failed_jobs, queue_workers, queue_controls, my_jobs, my_failed');
     }
 }

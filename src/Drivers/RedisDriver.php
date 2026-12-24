@@ -3,13 +3,15 @@
 namespace Doppar\Queue\Drivers;
 
 use Closure;
+use Doppar\Queue\Contracts\MonitorableDriver;
 use Doppar\Queue\Support\Envelope;
 use Doppar\Queue\Support\FailedJobRecord;
 use Doppar\Queue\Support\ReservedJob;
+use Doppar\Queue\Support\WorkerRecord;
 use Predis\Client;
 use Predis\Response\ServerException;
 
-class RedisDriver extends BaseDriver
+class RedisDriver extends BaseDriver implements MonitorableDriver
 {
     /**
      * Ready jobs are ordered by (PRIORITY_MAX - priority) * SCORE_BAND + arrival
@@ -68,24 +70,8 @@ class RedisDriver extends BaseDriver
     {
         return $this->script(
             'push',
-            [
-                $this->job($envelope->id),
-                $this->key('q', $envelope->queue, 'ready'),
-                $this->key('q', $envelope->queue, 'delayed'),
-                $this->key('queues'),
-                $this->key('seq'),
-                $this->key('unique', $envelope->uniqueKey ?? '-'),
-            ],
-            [
-                $envelope->id,
-                $envelope->queue,
-                $envelope->payload,
-                $envelope->priority,
-                $envelope->availableAt,
-                $envelope->createdAt ?: $this->now(),
-                $envelope->uniqueKey ?? '',
-                $this->now(),
-            ]
+            $this->pushKeys($envelope),
+            $this->pushArguments($envelope)
         ) === 1;
     }
 
@@ -129,7 +115,8 @@ class RedisDriver extends BaseDriver
                     (string) $claimed[2],
                     (int) $claimed[3],
                     $now,
-                    $now + $lease
+                    $now + $lease,
+                    (int) $claimed[4]
                 );
             }
         }
@@ -178,7 +165,15 @@ class RedisDriver extends BaseDriver
      */
     public function fail(ReservedJob $job, string $exception): bool
     {
-        return $this->script(
+        return $this->moveToFailed($job, $exception) !== null;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function moveToFailed(ReservedJob $job, string $exception): string|int|null
+    {
+        $id = (int) $this->script(
             'fail',
             [
                 $this->job((string) $job->id),
@@ -195,7 +190,9 @@ class RedisDriver extends BaseDriver
                 $this->key('failed') . ':',
                 (string) ($this->config['name'] ?? 'redis'),
             ]
-        ) > 0;
+        );
+
+        return $id > 0 ? $id : null;
     }
 
     /**
@@ -322,13 +319,14 @@ class RedisDriver extends BaseDriver
      */
     public function flushFailed(): int
     {
-        $ids = $this->client->zrange($this->key('failed'), 0, -1);
+        $flushed = 0;
 
-        foreach ($ids as $id) {
-            $this->forgetFailed($id);
+        while (($ids = $this->client->zrange($this->key('failed'), 0, self::CLEAR_BATCH - 1)) !== []) {
+            $this->client->del(array_map(fn(string $id): string => $this->key('failed', $id), $ids));
+            $flushed += (int) $this->client->zrem($this->key('failed'), ...$ids);
         }
 
-        return count($ids);
+        return $flushed;
     }
 
     /**
@@ -337,6 +335,174 @@ class RedisDriver extends BaseDriver
     public function countFailed(): int
     {
         return (int) $this->client->zcard($this->key('failed'));
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function failedPage(int $limit = 50, ?string $after = null, ?string $queue = null): array
+    {
+        $cursor = FailedJobRecord::parseCursor($after);
+        $limit = max(1, $limit);
+        $chunk = max($limit, 100);
+        $offset = 0;
+        $page = [];
+
+        do {
+            $scores = $this->client->zrevrangebyscore(
+                $this->key('failed'),
+                $cursor === null ? '+inf' : (string) $cursor[0],
+                '-inf',
+                ['withscores' => true, 'limit' => [$offset, $chunk]]
+            );
+            $offset += $chunk;
+
+            foreach ($scores as $id => $failedAt) {
+                $id = (string) $id;
+
+                if ($cursor !== null && (int) $failedAt === $cursor[0] && strcmp($id, $cursor[1]) >= 0) {
+                    continue;
+                }
+
+                if ($queue !== null && $this->client->hget($this->key('failed', $id), 'queue') !== $queue) {
+                    continue;
+                }
+
+                $record = $this->findFailed($id);
+
+                if ($record !== null) {
+                    $page[] = $record;
+                }
+
+                if (count($page) >= $limit) {
+                    return $page;
+                }
+            }
+        } while (count($scores) === $chunk);
+
+        return $page;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requeueFailed(string|int $id, Envelope $envelope): bool
+    {
+        return $this->script(
+            'requeue',
+            [
+                ...$this->pushKeys($envelope),
+                $this->key('failed'),
+                $this->key('failed', (string) $id),
+            ],
+            [...$this->pushArguments($envelope), (string) $id]
+        ) === 1;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function oldestReadyAt(string $queue): ?int
+    {
+        $oldest = (int) $this->script(
+            'oldest',
+            [
+                $this->key('q', $queue, 'ready'),
+                $this->key('q', $queue, 'delayed'),
+                $this->key('q', $queue, 'reserved'),
+            ],
+            [$this->now(), $this->key('job') . ':', self::SCORE_BAND]
+        );
+
+        return $oldest < 0 ? null : $oldest;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pauseQueue(string $queue): void
+    {
+        $this->client->sadd($this->key('paused'), [$queue]);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function resumeQueue(string $queue): bool
+    {
+        return (int) $this->client->srem($this->key('paused'), $queue) === 1;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pausedQueues(): array
+    {
+        $names = array_map('strval', $this->client->smembers($this->key('paused')));
+        sort($names);
+
+        return $names;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function requestRestart(): void
+    {
+        $this->client->incr($this->key('restart'));
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function restartToken(): int
+    {
+        return (int) $this->client->get($this->key('restart'));
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function saveWorker(WorkerRecord $worker): void
+    {
+        $this->client->hset($this->key('workers'), $worker->id, $worker->toJson());
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function forgetWorker(string $id): bool
+    {
+        return (int) $this->client->hdel($this->key('workers'), [$id]) === 1;
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function pruneWorkers(int $before): int
+    {
+        $expired = [];
+
+        foreach ($this->client->hgetall($this->key('workers')) as $id => $json) {
+            $worker = WorkerRecord::fromJson($json);
+
+            if ($worker === null || $worker->lastSeenAt < $before) {
+                $expired[] = (string) $id;
+            }
+        }
+
+        return $expired === [] ? 0 : (int) $this->client->hdel($this->key('workers'), $expired);
+    }
+
+    /**
+     * @inheritDoc
+     */
+    public function workers(): array
+    {
+        $workers = $this->client->hgetall($this->key('workers'));
+        ksort($workers);
+
+        return array_values(array_filter(array_map(WorkerRecord::fromJson(...), $workers)));
     }
 
     /**
@@ -354,6 +520,40 @@ class RedisDriver extends BaseDriver
             $row['exception'] ?? '',
             (int) ($row['failed_at'] ?? 0)
         );
+    }
+
+    /**
+     * @param Envelope $envelope
+     * @return array<int, string>
+     */
+    private function pushKeys(Envelope $envelope): array
+    {
+        return [
+            $this->job($envelope->id),
+            $this->key('q', $envelope->queue, 'ready'),
+            $this->key('q', $envelope->queue, 'delayed'),
+            $this->key('queues'),
+            $this->key('seq'),
+            $this->key('unique', $envelope->uniqueKey ?? '-'),
+        ];
+    }
+
+    /**
+     * @param Envelope $envelope
+     * @return array<int, string|int>
+     */
+    private function pushArguments(Envelope $envelope): array
+    {
+        return [
+            $envelope->id,
+            $envelope->queue,
+            $envelope->payload,
+            $envelope->priority,
+            $envelope->availableAt,
+            $envelope->createdAt ?: $this->now(),
+            $envelope->uniqueKey ?? '',
+            $this->now(),
+        ];
     }
 
     /**
@@ -413,7 +613,7 @@ if ARGV[7] ~= '' then
 end
 local seq = redis.call('INCR', KEYS[5])
 redis.call('HSET', KEYS[1], 'queue', ARGV[2], 'payload', ARGV[3], 'attempts', 0,
-    'priority', ARGV[4], 'seq', seq, 'created_at', ARGV[6], 'unique', ARGV[7])
+    'priority', ARGV[4], 'seq', seq, 'created_at', ARGV[6], 'unique', ARGV[7], 'ready_at', ARGV[5])
 redis.call('SADD', KEYS[4], ARGV[2])
 if tonumber(ARGV[5]) <= tonumber(ARGV[8]) then
     redis.call('ZADD', KEYS[2], string.format('%.0f', (100 - tonumber(ARGV[4])) * 1000000000000 + seq), ARGV[1])
@@ -438,11 +638,15 @@ local function score(id)
 end
 
 local function promote(from)
-    local ids = redis.call('ZRANGEBYSCORE', from, '-inf', now, 'LIMIT', 0, tonumber(ARGV[4]))
-    for _, id in ipairs(ids) do
+    local ids = redis.call('ZRANGEBYSCORE', from, '-inf', now, 'WITHSCORES', 'LIMIT', 0, tonumber(ARGV[4]))
+    for i = 1, #ids, 2 do
+        local id = ids[i]
         redis.call('ZREM', from, id)
         local s = score(id)
-        if s then redis.call('ZADD', KEYS[1], s, id) end
+        if s then
+            redis.call('HSET', prefix .. id, 'ready_at', ids[i + 1])
+            redis.call('ZADD', KEYS[1], s, id)
+        end
     end
 end
 
@@ -459,11 +663,15 @@ while true do
         local attempts = redis.call('HINCRBY', prefix .. id, 'attempts', 1)
         redis.call('HSET', prefix .. id, 'reserved_at', now)
         redis.call('ZADD', KEYS[3], now + lease, id)
-        local payload, queue = '', ''
+        local payload, queue, created, ready = '', '', '0', false
         for i = 1, #h, 2 do
-            if h[i] == 'payload' then payload = h[i + 1] elseif h[i] == 'queue' then queue = h[i + 1] end
+            local field = h[i]
+            if field == 'payload' then payload = h[i + 1]
+            elseif field == 'queue' then queue = h[i + 1]
+            elseif field == 'created_at' then created = h[i + 1]
+            elseif field == 'ready_at' then ready = h[i + 1] end
         end
-        return {id, queue, payload, attempts}
+        return {id, queue, payload, attempts, ready or created}
     end
 end
 LUA,
@@ -494,6 +702,7 @@ if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[1], 'reserved_at')
 local delay = tonumber(ARGV[3])
+redis.call('HSET', KEYS[1], 'ready_at', tonumber(ARGV[4]) + delay)
 if delay > 0 then
     redis.call('ZADD', KEYS[4], tonumber(ARGV[4]) + delay, ARGV[1])
 else
@@ -541,6 +750,53 @@ return {
     redis.call('ZCOUNT', KEYS[2], '(' .. now, '+inf'),
     redis.call('ZCOUNT', KEYS[3], '(' .. now, '+inf')
 }
+LUA,
+
+        // KEYS: job, ready, delayed, queues, seq, unique, failedIndex, failedRecord
+        // ARGV: id, queue, payload, priority, availableAt, createdAt, uniqueKey, now, failedId
+        'requeue' => <<<'LUA'
+if not redis.call('ZSCORE', KEYS[7], ARGV[9]) then return 0 end
+if ARGV[7] ~= '' then
+    if not redis.call('SET', KEYS[6], ARGV[1], 'NX') then
+        return 0
+    end
+end
+redis.call('ZREM', KEYS[7], ARGV[9])
+redis.call('DEL', KEYS[8])
+local seq = redis.call('INCR', KEYS[5])
+redis.call('HSET', KEYS[1], 'queue', ARGV[2], 'payload', ARGV[3], 'attempts', 0,
+    'priority', ARGV[4], 'seq', seq, 'created_at', ARGV[6], 'unique', ARGV[7], 'ready_at', ARGV[5])
+redis.call('SADD', KEYS[4], ARGV[2])
+if tonumber(ARGV[5]) <= tonumber(ARGV[8]) then
+    redis.call('ZADD', KEYS[2], string.format('%.0f', (100 - tonumber(ARGV[4])) * 1000000000000 + seq), ARGV[1])
+else
+    redis.call('ZADD', KEYS[3], ARGV[5], ARGV[1])
+end
+return 1
+LUA,
+
+        // KEYS: ready, delayed, reserved
+        // ARGV: now, jobPrefix, scoreBand
+        'oldest' => <<<'LUA'
+local oldest = nil
+local band = tonumber(ARGV[3])
+local function consider(value)
+    value = tonumber(value)
+    if value and (not oldest or value < oldest) then oldest = value end
+end
+local from = '-inf'
+while true do
+    local top = redis.call('ZRANGEBYSCORE', KEYS[1], from, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+    if #top == 0 then break end
+    local h = redis.call('HMGET', ARGV[2] .. top[1], 'ready_at', 'created_at')
+    consider(h[1] or h[2])
+    from = string.format('%.0f', (math.floor(tonumber(top[2]) / band) + 1) * band)
+end
+for k = 2, 3 do
+    local due = redis.call('ZRANGEBYSCORE', KEYS[k], '-inf', ARGV[1], 'WITHSCORES', 'LIMIT', 0, 1)
+    consider(due[2])
+end
+return oldest or -1
 LUA,
 
         // KEYS: failedIndex

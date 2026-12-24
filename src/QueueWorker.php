@@ -2,13 +2,25 @@
 
 namespace Doppar\Queue;
 
-use Doppar\Queue\Support\ReservedJob;
-use Doppar\Queue\Exceptions\MaxAttemptsExceededException;
-use Doppar\Queue\Exceptions\JobTimeoutException;
+use Doppar\Queue\Concerns\EmitsSignals;
+use Doppar\Queue\Concerns\ReportsToMonitor;
 use Doppar\Queue\Contracts\JobInterface;
+use Doppar\Queue\Exceptions\JobProcessException;
+use Doppar\Queue\Exceptions\JobTimeoutException;
+use Doppar\Queue\Exceptions\MaxAttemptsExceededException;
+use Doppar\Queue\Signals\JobFailed;
+use Doppar\Queue\Signals\JobLeaseLost;
+use Doppar\Queue\Signals\JobProcessed;
+use Doppar\Queue\Signals\JobReleased;
+use Doppar\Queue\Signals\JobStarted;
+use Doppar\Queue\Support\PayloadSummary;
+use Doppar\Queue\Support\ReservedJob;
 
 class QueueWorker
 {
+    use EmitsSignals;
+    use ReportsToMonitor;
+
     /**
      * The queue manager instance.
      *
@@ -102,6 +114,13 @@ class QueueWorker
     protected int $leaseRenewedAt = 0;
 
     /**
+     * High resolution time the current job started, or null before it ran.
+     *
+     * @var int|null
+     */
+    protected ?int $jobStartedAt = null;
+
+    /**
      * Seconds between lease renewals while a job runs in a timeout child process.
      *
      * @var int
@@ -142,6 +161,7 @@ class QueueWorker
 
     /**
      * Claim and process at most one job, without sleeping when the queue is empty.
+     * This is a direct request for work, so a paused queue is not skipped.
      *
      * @param string|array<int, string> $queue A name, a comma separated list, or an array, tried in order
      * @return bool
@@ -173,7 +193,24 @@ class QueueWorker
         $this->registerSignalHandlers();
 
         $startTime = time();
+        $this->startReporting($queue);
 
+        try {
+            $this->work($queue, $startTime);
+        } finally {
+            $this->stopReporting();
+        }
+    }
+
+    /**
+     * Process jobs until the worker is told to stop or reaches a limit.
+     *
+     * @param string $queue
+     * @param int $startTime
+     * @return void
+     */
+    protected function work(string $queue, int $startTime): void
+    {
         while (true) {
             // Check if we should quit
             if ($this->shouldQuit()) {
@@ -198,8 +235,23 @@ class QueueWorker
                 break;
             }
 
+            $this->report();
+
+            if ($this->restartRequested()) {
+                $this->stop(0, 'Restart requested');
+                break;
+            }
+
+            $open = $this->openQueues();
+
+            if ($open === []) {
+                $this->reportIdle();
+                $this->sleep($this->sleep);
+                continue;
+            }
+
             // Process the next job
-            $this->processNextJob($queue);
+            $this->processNextJob(implode(',', $open));
         }
     }
 
@@ -215,6 +267,7 @@ class QueueWorker
             $queueJob = $this->manager->pop($queue, $this->connection);
 
             if ($queueJob === null) {
+                $this->reportIdle();
                 $this->sleep($this->sleep);
                 return;
             }
@@ -261,6 +314,7 @@ class QueueWorker
     protected function runJobLifecycle(ReservedJob $queueJob): void
     {
         $job = null;
+        $this->jobStartedAt = null;
 
         try {
             // Unserialize the job
@@ -289,8 +343,23 @@ class QueueWorker
             $this->reservation = $queueJob;
             $this->leaseRenewedAt = time();
 
+            $this->reportJob($job, $queueJob);
+            $this->emit(JobStarted::class, fn() => new JobStarted(
+                $this->connectionName(),
+                $queueJob->queue,
+                $job->getJobId(),
+                $job::class,
+                $job,
+                $queueJob->attempts,
+                $maxAttempts,
+                $queueJob->readyAt > 0 ? max(0, $queueJob->reservedAt - $queueJob->readyAt) : null
+            ));
+
+            $this->jobStartedAt = hrtime(true);
+
             // Execute the job with timeout
             $this->executeJobWithTimeout($job);
+            $runtime = $this->runtime();
         } catch (\Throwable $e) {
             $this->reservation = null;
             $this->handleJobException($queueJob, $job, $e);
@@ -307,6 +376,7 @@ class QueueWorker
         try {
             if (!$this->manager->delete($queueJob, $this->connection)) {
                 $this->logError("Job {$job->getJobId()} finished but its lease was lost; another worker may run it again");
+                $this->announceLostLease($queueJob, $job, $runtime);
 
                 return;
             }
@@ -315,6 +385,16 @@ class QueueWorker
 
             return;
         }
+
+        $this->emit(JobProcessed::class, fn() => new JobProcessed(
+            $this->connectionName(),
+            $queueJob->queue,
+            $job->getJobId(),
+            $job::class,
+            $job,
+            $queueJob->attempts,
+            (float) $runtime
+        ));
 
         try {
             // Dispatch next job in chain if this job is chained
@@ -387,6 +467,8 @@ class QueueWorker
         // Clean up database connections before forking
         db()->cleanupAllConnections();
 
+        $channel = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP) ?: null;
+
         $this->insideTimeoutContext = true;
         $pid = pcntl_fork();
 
@@ -401,14 +483,17 @@ class QueueWorker
             // CHILD PROCESS
             pcntl_signal(SIGTERM, SIG_DFL);
             pcntl_signal(SIGINT, SIG_DFL);
+            $this->reportFatalErrors($channel);
 
             try {
                 // Create new database connection in child
                 db()->cleanupAllConnections();
+                $this->manager->purge();
                 $this->executeJob($job);
                 exit(0);
             } catch (\Throwable $e) {
-                error("Job exception: " . $e->getMessage());
+                $this->sendException($channel, $e);
+                $this->logChildException($e);
                 exit(1);
             }
         }
@@ -416,10 +501,17 @@ class QueueWorker
         // PARENT PROCESS
         $startTime = time();
         $timedOut = false;
+        $received = '';
+
+        if ($channel !== null) {
+            fclose($channel[1]);
+            stream_set_blocking($channel[0], false);
+        }
 
         while (true) {
             $status = null;
             $result = pcntl_waitpid($pid, $status, WNOHANG);
+            $received .= $channel === null ? '' : stream_get_contents($channel[0]);
 
             if ($result === $pid) {
                 $this->insideTimeoutContext = false;
@@ -434,7 +526,8 @@ class QueueWorker
                         return;
                     }
 
-                    throw new \RuntimeException("Job process exited with code {$exitCode}");
+                    throw JobProcessException::decode($received)
+                        ?? new \RuntimeException("Job process exited with code {$exitCode}");
                 }
 
                 if (pcntl_wifsignaled($status)) {
@@ -453,6 +546,7 @@ class QueueWorker
             }
 
             $this->renewLease();
+            $this->report();
 
             // Check timeout
             if ((time() - $startTime) >= $timeout) {
@@ -501,6 +595,62 @@ class QueueWorker
     }
 
     /**
+     * Send the exception of a job from its own process to the worker.
+     *
+     * @param array<int, resource>|null $channel
+     * @param \Throwable $exception
+     * @return void
+     */
+    protected function sendException(?array $channel, \Throwable $exception): void
+    {
+        if ($channel === null) {
+            return;
+        }
+
+        try {
+            fwrite($channel[1], JobProcessException::encode($exception));
+            fclose($channel[1]);
+        } catch (\Throwable) {
+            return;
+        }
+    }
+
+    /**
+     * Let the worker know about a fatal error that ends the process of a job.
+     *
+     * @param array<int, resource>|null $channel
+     * @return void
+     */
+    protected function reportFatalErrors(?array $channel): void
+    {
+        register_shutdown_function(function () use ($channel): void {
+            $error = error_get_last();
+
+            if ($error !== null && ($error['type'] & (E_ERROR | E_CORE_ERROR | E_COMPILE_ERROR)) !== 0) {
+                $this->sendException(
+                    $channel,
+                    new \ErrorException($error['message'], 0, $error['type'], $error['file'], $error['line'])
+                );
+            }
+        });
+    }
+
+    /**
+     * Write the exception of a job process to the application log.
+     *
+     * @param \Throwable $exception
+     * @return void
+     */
+    protected function logChildException(\Throwable $exception): void
+    {
+        try {
+            error("Job exception: " . $exception->getMessage());
+        } catch (\Throwable) {
+            return;
+        }
+    }
+
+    /**
      * Handle an exception that occurred while processing a job.
      *
      * @param ReservedJob $queueJob
@@ -510,47 +660,158 @@ class QueueWorker
      */
     protected function handleJobException(ReservedJob $queueJob, ?JobInterface $job, \Throwable $exception): void
     {
+        $runtime = $this->runtime();
+
         try {
             $this->logError("Job failed: " . $exception->getMessage());
 
-            if ($job === null) {
-                // Could not unserialize job, mark as failed immediately
-                $this->manager->markAsFailed($queueJob, $exception, $this->connection);
+            if ($job !== null && $queueJob->attempts < $job->tries()) {
+                $this->releaseForRetry($queueJob, $job, $exception, $runtime);
+
                 return;
             }
 
-            // Handle chain failure - chain stops here
-            if ($job->isChained()) {
-                $job->handleChainFailure($exception);
-            }
-
-            // Check if job should be retried
-            if ($queueJob->attempts < $job->tries()) {
-                // Release the job back to the queue with delay
-                $delay = $this->retryDelay($job, $queueJob->attempts);
-                $released = $this->manager->release($queueJob, $delay, $this->connection);
-
-                if ($released) {
-                    $this->logInfo("Job {$job->getJobId()} released back to queue (attempt {$queueJob->attempts}/{$job->tries()})");
-                } else {
-                    $this->logError("Failed to release job {$job->getJobId()} back to queue");
-                }
-            } else {
-                // Max attempts reached, mark as failed
-                $this->manager->markAsFailed($queueJob, $exception, $this->connection);
-
-                // Call the failed method on the job
-                try {
-                    $job->failed($exception);
-                } catch (\Throwable $e) {
-                    $this->logError("Failed callback error: " . $e->getMessage());
-                }
-
-                $this->logError("Job {$job->getJobId()} marked as failed after {$queueJob->attempts} attempts");
-            }
+            $this->failJob($queueJob, $job, $exception, $runtime);
         } catch (\Throwable $e) {
             $this->logError("Error handling job exception: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Give a job back to its queue for another attempt.
+     *
+     * @param ReservedJob $queueJob
+     * @param JobInterface $job
+     * @param \Throwable $exception
+     * @param float|null $runtime
+     * @return void
+     */
+    protected function releaseForRetry(ReservedJob $queueJob, JobInterface $job, \Throwable $exception, ?float $runtime): void
+    {
+        $delay = $this->retryDelay($job, $queueJob->attempts);
+
+        if (!$this->manager->release($queueJob, $delay, $this->connection)) {
+            $this->logError("Failed to release job {$job->getJobId()} back to queue");
+            $this->announceLostLease($queueJob, $job, $runtime);
+
+            return;
+        }
+
+        $this->logInfo("Job {$job->getJobId()} released back to queue (attempt {$queueJob->attempts}/{$job->tries()})");
+
+        $this->emit(JobReleased::class, fn() => new JobReleased(
+            $this->connectionName(),
+            $queueJob->queue,
+            $job->getJobId(),
+            $job::class,
+            $job,
+            $queueJob->attempts,
+            $runtime,
+            $delay,
+            $exception,
+            JobProcessException::classOf($exception)
+        ));
+    }
+
+    /**
+     * Move a job that cannot be retried to the failed store and run its failure callbacks.
+     *
+     * @param ReservedJob $queueJob
+     * @param JobInterface|null $job
+     * @param \Throwable $exception
+     * @param float|null $runtime
+     * @return void
+     */
+    protected function failJob(ReservedJob $queueJob, ?JobInterface $job, \Throwable $exception, ?float $runtime): void
+    {
+        $summary = PayloadSummary::from($queueJob->payload);
+        $jobId = $job?->getJobId() ?? $summary->jobId;
+        $failedId = $this->manager->markAsFailed($queueJob, $exception, $this->connection);
+
+        if ($failedId === false) {
+            $this->logError("Job {$jobId} failed but its lease was lost; another worker may run it again");
+
+            if ($job !== null) {
+                $this->announceLostLease($queueJob, $job, $runtime);
+            }
+
+            return;
+        }
+
+        $this->jobsFailed++;
+        $this->logError("Job {$jobId} marked as failed after {$queueJob->attempts} attempts");
+
+        $this->emit(JobFailed::class, fn() => new JobFailed(
+            $this->connectionName(),
+            $queueJob->queue,
+            $jobId,
+            $job === null ? $summary->jobClass : $job::class,
+            $job,
+            $queueJob->attempts,
+            $runtime,
+            $failedId === true ? null : $failedId,
+            $exception,
+            JobProcessException::classOf($exception)
+        ));
+
+        if ($job === null) {
+            return;
+        }
+
+        try {
+            if ($job->isChained()) {
+                $job->handleChainFailure($exception);
+            }
+        } catch (\Throwable $e) {
+            $this->logError("Chain failure callback error: " . $e->getMessage());
+        }
+
+        try {
+            $job->failed($exception);
+        } catch (\Throwable $e) {
+            $this->logError("Failed callback error: " . $e->getMessage());
+        }
+    }
+
+    /**
+     * Emit the signal for an attempt whose job now belongs to another worker.
+     *
+     * @param ReservedJob $queueJob
+     * @param JobInterface $job
+     * @param float|null $runtime
+     * @return void
+     */
+    protected function announceLostLease(ReservedJob $queueJob, JobInterface $job, ?float $runtime): void
+    {
+        $this->emit(JobLeaseLost::class, fn() => new JobLeaseLost(
+            $this->connectionName(),
+            $queueJob->queue,
+            $job->getJobId(),
+            $job::class,
+            $job,
+            $queueJob->attempts,
+            $runtime
+        ));
+    }
+
+    /**
+     * Get the milliseconds the current job has been running, or null when it never started.
+     *
+     * @return float|null
+     */
+    protected function runtime(): ?float
+    {
+        return $this->jobStartedAt === null ? null : round((hrtime(true) - $this->jobStartedAt) / 1e6, 2);
+    }
+
+    /**
+     * Get the name of the connection this worker consumes.
+     *
+     * @return string
+     */
+    protected function connectionName(): string
+    {
+        return $this->connection ?? $this->manager->getDefaultConnection();
     }
 
     /**
@@ -638,6 +899,7 @@ class QueueWorker
     public function stop(int $status = 0, string $message = ''): void
     {
         $this->shouldQuit = true;
+        $this->stopReason = $message;
 
         if ($message) {
             $this->logInfo($message);

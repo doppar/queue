@@ -4,6 +4,7 @@ namespace Doppar\Queue\Tests\Contract;
 
 use Doppar\Queue\Contracts\QueueDriver;
 use Doppar\Queue\Support\Envelope;
+use Doppar\Queue\Support\WorkerRecord;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -645,5 +646,244 @@ abstract class QueueDriverContract extends TestCase
 
         $this->assertSame($payload, $record->payload);
         $this->assertSame($exception, $record->exception);
+    }
+
+    // ------------------------------------------------------------------
+    // Monitoring
+    // ------------------------------------------------------------------
+
+    private function envelope(string $id, ?string $unique = null, string $queue = 'default'): Envelope
+    {
+        return new Envelope($id, $queue, "payload-{$id}", $this->now, 0, $unique, $this->now);
+    }
+
+    private function failJob(string $id, string $queue = 'default'): string|int
+    {
+        $this->push($id, $queue);
+
+        return $this->driver->moveToFailed($this->driver->pop($queue), "failure {$id}");
+    }
+
+    private function worker(string $id, int $seenAt, int $processed = 0): WorkerRecord
+    {
+        return new WorkerRecord($id, 'contract', ['high', 'default'], 'host', 42, WorkerRecord::IDLE, $seenAt, $seenAt, $seenAt + 15, $processed);
+    }
+
+    public function testAReservationKnowsWhenItsJobBecameReady(): void
+    {
+        $this->push('now');
+        $this->push('later', 'delayed', delay: 30);
+        $this->advance(45);
+
+        $this->assertSame($this->now - 45, $this->driver->pop('default')->readyAt);
+        $this->assertSame($this->now - 15, $this->driver->pop('delayed')->readyAt);
+    }
+
+    public function testAReleasedOrReclaimedJobBecomesReadyAgainAtItsNewTime(): void
+    {
+        $this->push('a');
+        $this->driver->release($this->driver->pop('default'), 20);
+        $this->advance(25);
+
+        $second = $this->driver->pop('default');
+        $this->assertSame($this->now - 5, $second->readyAt, 'counted from the end of the retry delay');
+
+        $this->advance(self::LEASE + 7);
+        $this->assertSame($this->now - 7, $this->driver->pop('default')->readyAt, 'counted from the end of the lost lease');
+    }
+
+    public function testMoveToFailedReturnsTheIdOfTheFailedJob(): void
+    {
+        $first = $this->failJob('a');
+        $second = $this->failJob('b');
+
+        $this->assertNotSame($first, $second);
+        $this->assertSame('payload-a', $this->driver->findFailed($first)?->payload);
+        $this->assertSame('payload-b', $this->driver->findFailed($second)?->payload);
+    }
+
+    public function testMoveToFailedWithAStaleReservationReturnsNull(): void
+    {
+        $this->push('a');
+        $job = $this->driver->pop('default');
+        $this->driver->delete($job);
+
+        $this->assertNull($this->driver->moveToFailed($job, 'boom'));
+        $this->assertSame(0, $this->driver->countFailed());
+    }
+
+    public function testFailedPagesCoverEveryRecordOnceEvenWhenTheyFailedInTheSameSecond(): void
+    {
+        for ($i = 1; $i <= 23; $i++) {
+            $this->failJob("j{$i}");
+
+            if ($i % 12 === 0) {
+                $this->advance(1);
+            }
+        }
+
+        $seen = [];
+        $times = [];
+        $cursor = null;
+
+        while (($page = $this->driver->failedPage(5, $cursor)) !== []) {
+            $this->assertLessThanOrEqual(5, count($page));
+            $cursor = end($page)->cursor();
+
+            foreach ($page as $record) {
+                $seen[] = $record->payload;
+                $times[] = $record->failedAt;
+            }
+        }
+
+        $sorted = $times;
+        rsort($sorted);
+
+        $this->assertCount(23, $seen);
+        $this->assertCount(23, array_unique($seen));
+        $this->assertSame($sorted, $times, 'newest first');
+    }
+
+    public function testAFailedPageContinuesAfterItsCursorRecordWasRemoved(): void
+    {
+        foreach (['a', 'b', 'c', 'd'] as $id) {
+            $this->failJob($id);
+            $this->advance(1);
+        }
+
+        $page = $this->driver->failedPage(2);
+        array_map(fn($record) => $this->driver->forgetFailed($record->id), $page);
+
+        $this->assertSame(
+            ['payload-b', 'payload-a'],
+            array_column($this->driver->failedPage(2, end($page)->cursor()), 'payload')
+        );
+    }
+
+    public function testFailedPagesCanBeLimitedToOneQueue(): void
+    {
+        foreach (['a', 'b', 'c'] as $id) {
+            $this->failJob($id, 'emails');
+            $this->failJob("other-{$id}", 'reports');
+            $this->advance(1);
+        }
+
+        $page = $this->driver->failedPage(2, queue: 'emails');
+        $rest = $this->driver->failedPage(2, end($page)->cursor(), 'emails');
+
+        $this->assertSame(['payload-c', 'payload-b'], array_column($page, 'payload'));
+        $this->assertSame(['payload-a'], array_column($rest, 'payload'));
+    }
+
+    public function testAnInvalidFailedCursorIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        $this->driver->failedPage(10, 'nonsense');
+    }
+
+    public function testRequeueSwapsAFailedJobForAQueuedOneOnlyOnce(): void
+    {
+        $id = $this->failJob('a');
+
+        $this->assertTrue($this->driver->requeueFailed($id, $this->envelope('a2')));
+        $this->assertFalse($this->driver->requeueFailed($id, $this->envelope('a3')));
+
+        $this->assertSame(0, $this->driver->countFailed());
+        $this->assertNull($this->driver->findFailed($id));
+        $this->assertSame(['payload-a2'], $this->drain());
+    }
+
+    public function testRequeueKeepsTheFailedJobWhenItsUniqueKeyIsTaken(): void
+    {
+        $id = $this->failJob('a');
+        $this->push('b', unique: 'k');
+
+        $this->assertFalse($this->driver->requeueFailed($id, $this->envelope('a2', 'k')));
+
+        $this->assertNotNull($this->driver->findFailed($id));
+        $this->assertSame(1, $this->driver->countFailed());
+        $this->assertSame(['payload-b'], $this->drain());
+    }
+
+    public function testOldestReadyAtFollowsTheFrontOfTheQueue(): void
+    {
+        $this->assertNull($this->driver->oldestReadyAt('default'));
+
+        $start = $this->now;
+        $this->push('later', delay: 100);
+        $this->assertNull($this->driver->oldestReadyAt('default'), 'a delayed job is not waiting');
+
+        $this->push('low', priority: -5);
+        $this->advance(10);
+        $this->push('high', priority: 50);
+
+        $this->assertSame($start, $this->driver->oldestReadyAt('default'), 'low priority jobs count too');
+
+        $this->driver->delete($this->driver->pop('default'));
+        $low = $this->driver->pop('default');
+        $this->assertNull($this->driver->oldestReadyAt('default'), 'a running job is not waiting');
+
+        $this->advance(self::LEASE + 3);
+        $this->assertSame($low->leaseExpiresAt, $this->driver->oldestReadyAt('default'));
+
+        $this->driver->delete($this->driver->pop('default'));
+        $this->advance(60);
+        $this->assertSame($start + 100, $this->driver->oldestReadyAt('default'), 'a delayed job counts once it is due');
+    }
+
+    public function testQueuesCanBePausedAndResumed(): void
+    {
+        $this->assertSame([], $this->driver->pausedQueues());
+
+        $this->driver->pauseQueue('emails');
+        $this->driver->pauseQueue('emails');
+        $this->driver->pauseQueue('billing');
+        $this->driver->pauseQueue('2024');
+
+        $this->assertSame(['2024', 'billing', 'emails'], $this->driver->pausedQueues());
+        $this->assertTrue($this->driver->resumeQueue('emails'));
+        $this->assertFalse($this->driver->resumeQueue('emails'));
+        $this->assertSame(['2024', 'billing'], $this->driver->pausedQueues());
+    }
+
+    public function testEveryRestartRequestChangesTheToken(): void
+    {
+        $tokens = [$this->driver->restartToken()];
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->driver->requestRestart();
+            $tokens[] = $this->driver->restartToken();
+        }
+
+        $this->assertSame($tokens, array_unique($tokens));
+        $this->assertSame([], $this->driver->pausedQueues(), 'a restart is not a pause');
+    }
+
+    public function testWorkersAreStoredUpdatedAndForgotten(): void
+    {
+        $this->driver->saveWorker($this->worker('w1', $this->now));
+        $this->driver->saveWorker($this->worker('w1', $this->now));
+        $this->driver->saveWorker($this->worker('w2', $this->now));
+        $this->driver->saveWorker($this->worker('w1', $this->now + 5, processed: 9));
+
+        $this->assertEquals(
+            [$this->worker('w1', $this->now + 5, processed: 9), $this->worker('w2', $this->now)],
+            $this->driver->workers()
+        );
+
+        $this->assertTrue($this->driver->forgetWorker('w1'));
+        $this->assertFalse($this->driver->forgetWorker('w1'));
+        $this->assertCount(1, $this->driver->workers());
+    }
+
+    public function testPruningRemovesOnlyWorkersThatWentSilent(): void
+    {
+        $this->driver->saveWorker($this->worker('old', $this->now - 100));
+        $this->driver->saveWorker($this->worker('new', $this->now));
+
+        $this->assertSame(1, $this->driver->pruneWorkers($this->now - 50));
+        $this->assertSame(0, $this->driver->pruneWorkers($this->now - 50));
+        $this->assertSame(['new'], array_column($this->driver->workers(), 'id'));
     }
 }
